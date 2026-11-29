@@ -5,6 +5,7 @@ import json
 import platform
 import shutil
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
 from uuid import uuid4
 
@@ -74,10 +75,11 @@ def main() -> int:
                     )
                 }
                 output = args.out or (Path("artifacts") / uuid4().hex[:12])
-                result = reconstruct(
-                    args.video, output, Settings.for_profile(args.profile, **overrides),
-                    progress=lambda stage: print(stage, file=sys.stderr, flush=True),
-                )
+                with redirect_stdout(sys.stderr):
+                    result = reconstruct(
+                        args.video, output, Settings.for_profile(args.profile, **overrides),
+                        progress=lambda stage: print(stage, file=sys.stderr, flush=True),
+                    )
                 print(f"Scene saved to {output / 'scene.json'}", file=sys.stderr)
             case "inspect":
                 result = read_scene(args.scene)

@@ -61,7 +61,7 @@ def test_job_publication_and_restart_preserve_outputs(tmp_path, video, monkeypat
         assert source.read_bytes() == video
         progress("export")
         check_cancel()
-        manifest = {"quality": "verified-for-test", "artifacts": {"points.ply": "application/octet-stream"},
+        manifest = {"version": 1, "quality": "verified-for-test", "artifacts": {"points.ply": "application/octet-stream"},
                     "metrics": {"points": 3}}
         (output / "scene.json").write_text(json.dumps(manifest))
         (output / "points.ply").write_bytes(b"ply\n")
@@ -143,3 +143,27 @@ def test_serves_production_frontend_and_preserves_api(tmp_path):
         assert client.get("/").text == "<title>Outframe</title>"
         assert client.get("/assets/app.js").text == "// bundled app"
         assert client.get(ENDPOINT).json() == []
+
+
+def test_worker_recovers_published_scene_after_interruption(tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    store = api.JobStore(tmp_path)
+    store.initialize()
+    job_id = "interrupted"
+    output = store.jobs / job_id / "scene"
+    output.mkdir(parents=True)
+    settings = api.Settings.for_profile("low-vram")
+    store.enqueue(job_id, "phone.mp4", "source.mp4", settings)
+    assert store.claim()["id"] == job_id
+    manifest = {"version": 1, "quality": "reconstructed", "artifacts": {}, "settings": asdict(settings)}
+    (output / "scene.json").write_text(json.dumps(manifest))
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("A published scene should be recovered without re-running reconstruction")
+
+    monkeypatch.setattr(api, "reconstruct", unexpected)
+    with TestClient(api.create_app(tmp_path)) as client:
+        job_url = f"{ENDPOINT}/{job_id}"
+        assert terminal_job(client, job_url)["state"] == "completed"
+        assert client.get(f"{job_url}/scene").json() == manifest

@@ -4,3 +4,6 @@ ts	phase	decision	why	evidence	result
 2026-11-29T08:07:53Z	fusion	Compared observed only and architectural output on the same video	Completion must preserve surfaces and free-space evidence	scripts/verify-scene.py	observed files byte-identical; zero evidence overlap
 2026-11-29T08:07:53Z	training	Trained on synthetic rooms with disjoint physical scene IDs	Test training and held-out metrics before real-data validation	docs/TRAINING.md	synthetic test IoU 0.6890
 2026-11-29T08:07:54Z	delivery	Created the private shiv207/outframe GitHub repo	User authorized a push and neither checkout had a remote	https://github.com/shiv207/outframe	remote created
+2026-11-29T08:19:04Z	viewer	Drove real video upload through PlayCanvas rendering	Confirm the PLY and inferred mesh load through their production paths	frontend/tests/workspace.spec.ts	camera movement, evidence modes and download passed
+2026-11-29T08:19:04Z	worker	Recover already published scenes after a restart	The process can exit between manifest publication and database completion	tests/test_api.py	regression failed before and passes after
+2026-11-29T08:19:04Z	install	Verified pinned source archive and built the local model package	Avoid pulling large Git history or the unused export dependency stack	scripts/install-da3.sh	macOS installer passed

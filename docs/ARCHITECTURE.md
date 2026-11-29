@@ -18,6 +18,7 @@ Occupancy derives from surface and free-space observation counts. Completion rec
 | `observed.gaussian.ply` | Binary little-endian 3DGS PLY with float32 centers and degree-zero spherical harmonics, log scales, logit opacity, and WXYZ quaternions |
 | `occupancy.npz` | Origin, isotropic cell size, XYZ state array, separate observed ray counts, inferred mask, and point support aligned to the PLY order |
 | `occupancy.bin` | Raw C-order `uint8` array in XYZ dimension order. Values 0, 1, 2, and 3 are unknown, observed free, observed surface, and inferred occupancy |
+| `point-support.bin` | One byte per observed point, in point PLY order. Each value is the number of agreeing views including the source view |
 | `inferred.glb` | Optional triangle mesh clipped to selected unknown voxels |
 
 An underconstrained run publishes a manifest with its quality reason and no trusted scene. Incomplete runs may reuse successfully cached geometry when settings and input content match. The final scene manifest is published atomically.

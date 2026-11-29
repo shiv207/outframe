@@ -260,6 +260,7 @@ def _reconstruct(
         if manifest["quality"] == "reconstructed":
             write_points(artifact("observed.ply"), cloud.xyz, cloud.rgb)
             state.tofile(artifact("occupancy.bin"))
+            cloud.agreement.tofile(artifact("point-support.bin"))
             np.savez_compressed(
                 artifact("occupancy.npz"), state=state, observed_surface_count=grid.surface,
                 observed_free_count=grid.free, inferred=grid.inferred, origin=grid.origin, cell=grid.cell,

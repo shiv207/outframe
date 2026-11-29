@@ -13,6 +13,7 @@ ARTIFACT_TYPES = {
     "observations.npz": "application/octet-stream",
     "occupancy.npz": "application/octet-stream",
     "occupancy.bin": "application/octet-stream",
+    "point-support.bin": "application/octet-stream",
     "inferred.glb": "model/gltf-binary",
 }
 

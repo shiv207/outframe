@@ -4,7 +4,7 @@ Outframe reconstructs a static indoor scene from one RGB video. It uses Depth An
 
 ## Install
 
-Install Git, [uv](https://docs.astral.sh/uv/), FFmpeg and Node.js 22 or later. Use an isolated Python 3.12 environment.
+Install Git, uv, FFmpeg and Node.js 22 or later. Use macOS or Linux. [Install uv](https://docs.astral.sh/uv/). Use an isolated Python 3.12 environment.
 
 ```sh
 uv sync --locked --python 3.12 --extra dev
@@ -41,6 +41,18 @@ Use `--completion none` for observed-only output. The `low-vram` profile uses ei
 .venv/bin/outframe reconstruct artifacts/input/phone.mp4 --profile low-vram --device cpu --completion none --out artifacts/phone-observed
 .venv/bin/outframe evaluate --config configs/evaluation.toml
 .venv/bin/outframe train --config configs/completion.toml
+```
+
+To run the Chromium check, build the frontend and start the server on port 8170 in another terminal. Fetch the demo input before running the test.
+
+```sh
+.venv/bin/outframe serve --root artifacts/verify-server --port 8170
+```
+
+```sh
+./scripts/fetch-demo.sh
+npm --prefix frontend exec -- playwright install chromium
+npm --prefix frontend run test:browser
 ```
 
 See [architecture and scene format](docs/ARCHITECTURE.md), [research decisions](docs/RESEARCH.md), [synthetic training](docs/TRAINING.md), [results](docs/BENCHMARKS.md), and [current status](PROGRESS.md). Open [coninue.md](coninue.md) for the prompt to resume this work in another Codex session.

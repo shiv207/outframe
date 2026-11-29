@@ -25,6 +25,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .ingestion import probe
 from .pipeline import Settings, reconstruct
+from .scene import read_scene
 
 PREFIX = "/api/v1/reconstructions"
 MAX_UPLOAD_BYTES = 256 * 1024 * 1024
@@ -227,13 +228,13 @@ class JobStore:
             try:
                 self.check_cancel(job_id)
                 output.mkdir(exist_ok=True)
-                manifest = reconstruct(
-                    job_dir / row["input_name"], output, Settings(**json.loads(row["settings"])),
-                    progress=lambda stage: self.progress(job_id, stage),
-                    check_cancel=lambda: self.check_cancel(job_id),
-                )
                 if not (output / "scene.json").is_file():
-                    raise RuntimeError("Reconstruction did not publish a scene manifest")
+                    reconstruct(
+                        job_dir / row["input_name"], output, Settings(**json.loads(row["settings"])),
+                        progress=lambda stage: self.progress(job_id, stage),
+                        check_cancel=lambda: self.check_cancel(job_id),
+                    )
+                manifest = read_scene(output)
                 self.finish(job_id, "completed", quality=manifest.get("quality"))
             except JobCancelled:
                 self.finish(job_id, "cancelled")

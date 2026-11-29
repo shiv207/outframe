@@ -6,7 +6,9 @@
 - Verified that both observed exports and observed evidence counts match between observed-only and architectural runs. The inferred mesh adds 1,267 unknown voxels and overlaps zero observed voxels.
 - Mapped available data sources and recorded the output conventions, model and dependency pins, and reproducible commands. Measured results are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - Ran a reproducible 12-epoch synthetic 3D U-Net training experiment with train, validation and test scene splits. The held-out synthetic IoU was 0.6890. Production reconstruction uses architectural completion.
-- Added local SQLite jobs, API validation, artifact retrieval, and cancellation. Browser and final integration checks are tracked separately as the viewer is built.
+- Verified local SQLite jobs, validation, cancellation, and recovery after an interruption between manifest publication and the database status update.
+- Verified the browser with a real RGB upload, PlayCanvas Gaussian rendering, an orbit to a new viewpoint, all layer switches, and a Gaussian PLY download.
+- Verified the pinned installer on macOS and the production frontend build. The final local suite includes 27 Python tests and a Chromium end-to-end check.
 
 ## Remaining research
 

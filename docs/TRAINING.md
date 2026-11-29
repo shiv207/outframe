@@ -4,18 +4,17 @@ The training command fits a small 3D U-Net to partial indoor occupancy grids. It
 
 ## Run the synthetic experiment
 
-From the repository root:
+Install dependencies using the [README](../README.md). Run from the repository root.
 
 ```sh
-uv sync --extra dev --extra training
-uv run --extra training outframe train --config configs/completion.toml
-uv run --extra dev --extra training pytest -q tests/test_training.py
+.venv/bin/outframe train --config configs/completion.toml
+.venv/bin/pytest -q tests/test_training.py
 ```
 
 The supplied configuration writes `artifacts/training/synthetic-smoke/checkpoint.pt` after each epoch and `metrics.json` after the final test evaluation. Paths in TOML are relative to the working directory. To resume, copy the configuration, increase `epochs` to the desired total, and pass the saved checkpoint.
 
 ```sh
-uv run --extra training outframe train --config configs/completion-resume.toml \
+.venv/bin/outframe train --config configs/completion-resume.toml \
   --resume artifacts/training/synthetic-smoke/checkpoint.pt
 ```
 

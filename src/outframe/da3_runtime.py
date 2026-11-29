@@ -87,6 +87,11 @@ def predict(images: list["NDArray[np.uint8]"], *, resolution: int, device: str) 
         precision = torch.autocast("cuda", dtype=dtype)
     with torch.inference_mode(), precision:
         output = model(device_input, export_feat_layers=[], use_ray_pose=False, ref_view_strategy="first")
+    # NumPy cannot represent bfloat16. The upstream converter calls .numpy()
+    # directly for these camera and image outputs.
+    for key in ("depth", "conf", "extrinsics", "intrinsics", "sky"):
+        if key in output and output[key] is not None and output[key].dtype == torch.bfloat16:
+            output[key] = output[key].float()
     prediction = OutputProcessor()(output)
 
     normalization = InputProcessor.NORMALIZE

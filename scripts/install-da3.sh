@@ -37,5 +37,22 @@ fi
 uv pip install --python "$python" \
     'addict==2.4.0' 'einops==0.8.2' 'huggingface-hub==2.5.0' 'imageio==2.38.2' \
     'omegaconf==2.4.0' 'safetensors==0.8.0' 'tqdm==4.70.1'
-uv pip install --python "$python" --no-deps \
-    'git+https://github.com/ByteDance-Seed/Depth-Anything-3.git@3d835ec1a5802d64a8b8b15f817a1ab54809bfe4'
+source_dir=$(mktemp -d)
+trap 'rm -rf "$source_dir"' EXIT HUP INT TERM
+archive="$source_dir/depth-anything-3.tar.gz"
+revision=3d835ec1a5802d64a8b8b15f817a1ab54809bfe4
+checksum=98aa2dd53ab44b96cef5190ae4841c6ae51797d099b784e08e12a1a55bd3a69b
+curl --fail --location --retry 2 --output "$archive" \
+    "https://codeload.github.com/ByteDance-Seed/Depth-Anything-3/tar.gz/$revision"
+"$python" - "$archive" "$checksum" <<'PYTHON'
+import hashlib
+import sys
+
+path, expected = sys.argv[1:]
+with open(path, "rb") as stream:
+    actual = hashlib.file_digest(stream, "sha256").hexdigest()
+if actual != expected:
+    raise SystemExit("DA3 source archive checksum mismatch")
+PYTHON
+tar -xzf "$archive" -C "$source_dir"
+uv pip install --python "$python" --no-deps "$source_dir/Depth-Anything-3-$revision"

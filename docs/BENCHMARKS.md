@@ -28,6 +28,10 @@ The cold observed-only CLI run completed in 12.78 s with 1,232,322,560 bytes pea
 
 A separate direct six-frame CPU inference check at 252 pixels returned finite positive depth, aligned RGB and scores, proper W2C rotations, and 0.81% to 2.54% median adjacent depth reprojection error. That is internal consistency, measured against model estimates in another input view.
 
+## Browser verification
+
+The Chromium test uploads the cited clip to the local worker, waits for the manifest and PLY downloads, and renders 22,713 Gaussians using PlayCanvas. It moves the camera and verifies that the rendered image changes. It switches between points, combined evidence, inferred mesh, occupancy, unknown space, and view support, then downloads and reads the Gaussian PLY header. The rendered scene visibly has holes and blur near occlusion boundaries. This test verifies novel-view rendering and provenance presentation.
+
 ## Synthetic and pending measurements
 
 The [synthetic 3D U-Net experiment](TRAINING.md) records held-out occupancy IoU, Brier score, free-space violations, and surface retention. Synthetic scene partitions are disjoint. Real indoor generalization remains untested.
