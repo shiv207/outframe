@@ -1,0 +1,6 @@
+ts	phase	decision	why	evidence	result
+2026-11-28T20:27:34Z	start	Used the original checkout specification	The linked worktree starts at an empty commit	Outframe.md	specification restored
+2026-11-29T08:07:53Z	geometry	Ran pinned DA3 Small network and processors on CPU	The public API loads a second OpenMP runtime on this host	docs/RESEARCH.md	verified on real phone frames
+2026-11-29T08:07:53Z	fusion	Compared observed only and architectural output on the same video	Completion must preserve surfaces and free-space evidence	scripts/verify-scene.py	observed files byte-identical; zero evidence overlap
+2026-11-29T08:07:53Z	training	Trained on synthetic rooms with disjoint physical scene IDs	Test training and held-out metrics before real-data validation	docs/TRAINING.md	synthetic test IoU 0.6890
+2026-11-29T08:07:54Z	delivery	Created the private shiv207/outframe GitHub repo	User authorized a push and neither checkout had a remote	https://github.com/shiv207/outframe	remote created

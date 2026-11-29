@@ -1,0 +1,9 @@
+dataset = "SpatialScene3D video3, real handheld capture without independent reference geometry"
+
+[[scenes]]
+name = "observed-only"
+path = "../artifacts/phone-observed"
+
+[[scenes]]
+name = "architectural"
+path = "../artifacts/phone-architectural"

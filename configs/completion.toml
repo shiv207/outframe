@@ -1,0 +1,18 @@
+[training]
+grid_size = 16
+width = 8
+train_scenes = 18
+validation_scenes = 6
+test_scenes = 6
+batch_size = 3
+epochs = 12
+cpu_threads = 2
+seed = 73
+device = "cpu"
+learning_rate = 0.003
+positive_weight = 1.8
+occupancy_weight = 1.0
+surface_weight = 0.15
+free_weight = 0.5
+preservation_weight = 0.5
+output_dir = "artifacts/training/synthetic-smoke"
