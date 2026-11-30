@@ -85,7 +85,10 @@ def write_points(path: Path, xyz: np.ndarray, rgb: np.ndarray) -> None:
         data.tofile(stream)
 
 
-def optimize(splats: Splats, geometry, steps: int, check_cancel: Callable[[], None]) -> Splats:
+def optimize(
+    splats: Splats, geometry, steps: int, check_cancel: Callable[[], None],
+    *, gradient_weight: float = .75,
+) -> Splats:
     """Keep evidence centers fixed during appearance and footprint refinement."""
     try:
         import torch
@@ -116,7 +119,17 @@ def optimize(splats: Splats, geometry, steps: int, check_cancel: Callable[[], No
             xyz, quat, scale.exp(), opacity.sigmoid(), colors.clamp(0, 1),
             pose[None], k[None], width, height, packed=True, radius_clip=0.,
         )
-        loss = ((render[0] - target).abs() * (alpha[0].detach() > .05)).mean()
+        error = render[0] - target
+        coverage = alpha[0].detach()
+        loss = (error.abs() * (coverage > .05)).mean()
+        supported = coverage > .25
+        horizontal_error = (error[:, 1:] - error[:, :-1]).abs()
+        vertical_error = (error[1:] - error[:-1]).abs()
+        # Compare image gradients only between pairs of covered pixels.
+        loss = loss + gradient_weight * (
+            (horizontal_error * (supported[:, 1:] & supported[:, :-1])).mean()
+            + (vertical_error * (supported[1:] & supported[:-1])).mean()
+        )
         loss = loss + .01 * (scale - initial_scale).square().mean()
         if not torch.isfinite(loss):
             raise RuntimeError("gsplat optimization produced a non-finite loss")

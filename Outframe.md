@@ -47,7 +47,7 @@ Traditional photogrammetry, NeRF and Gaussian splatting typically rely on suffic
 
 | Input | Output |
 | --- | --- |
-| One short RGB smartphone video | Navigable Gaussian scene |
+| One short RGB smartphone video or 2–40 ordered room photos | Navigable Gaussian scene |
 | Casual handheld movement | Approximate room layout |
 | Limited viewing angles | Completed or explicitly unknown geometry |
 | Optional camera intrinsics or IMU data | Surface provenance and confidence |

@@ -11,6 +11,8 @@ from outframe.splats import read_splats
 parser = argparse.ArgumentParser()
 parser.add_argument("scene", type=Path)
 parser.add_argument("--baseline", type=Path)
+parser.add_argument("--initialized", type=Path,
+                    help="Compare an optimized scene to the same initialized geometry")
 args = parser.parse_args()
 scene = args.scene
 manifest = read_scene(scene)
@@ -48,4 +50,25 @@ if args.baseline:
     ) as b:
         for name in ("observed_surface_count", "observed_free_count"):
             np.testing.assert_array_equal(a[name], b[name])
+if args.initialized:
+    initial = read_scene(args.initialized)
+    assert manifest["gaussian_fit"] == "optimized" and initial["gaussian_fit"] == "initialized"
+    original = read_splats(args.initialized / "observed.gaussian.ply")
+    np.testing.assert_array_equal(splats.xyz, original.xyz)
+    np.testing.assert_array_equal(splats.quat, original.quat)
+    assert any(not np.array_equal(getattr(splats, field), getattr(original, field))
+               for field in ("dc", "opacity_logit", "log_scale"))
+    assert manifest["cameras"] == initial["cameras"]
+    assert manifest["grid"] == initial["grid"]
+    for name in ("observed.ply", "occupancy.bin", "point-support.bin", "inferred.glb"):
+        if name in manifest["artifacts"] or name in initial["artifacts"]:
+            assert (scene / name).read_bytes() == (args.initialized / name).read_bytes()
+    for archive in ("occupancy.npz", "observations.npz"):
+        with np.load(scene / archive, allow_pickle=False) as a, np.load(
+            args.initialized / archive, allow_pickle=False
+        ) as b:
+            assert set(a.files) == set(b.files)
+            for name in a.files:
+                np.testing.assert_array_equal(a[name], b[name])
+    print("Optimization changed rendering parameters; centers, cameras and evidence are identical")
 print(f"{len(cameras)} estimated cameras, {len(splats.xyz)} Gaussians, {inferred.sum()} inferred voxels")

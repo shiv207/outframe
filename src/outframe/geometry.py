@@ -1,6 +1,8 @@
 """Geometry exchange uses optical-axis depth and right-handed OpenCV cameras."""
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
@@ -22,6 +24,36 @@ def rescale_intrinsics(
     k: np.ndarray, source: tuple[int, int], target: tuple[int, int]
 ) -> np.ndarray:
     return np.diag([target[0] / source[0], target[1] / source[1], 1.]) @ k
+
+
+@dataclass(frozen=True)
+class IntrinsicsCalibration:
+    image_size: tuple[int, int]
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+
+    @classmethod
+    def read(cls, path: Path) -> "IntrinsicsCalibration":
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict) or set(data) != {"image_size", "fx", "fy", "cx", "cy"}:
+            raise ValueError("Calibration must define image_size, fx, fy, cx, and cy")
+        size = data["image_size"]
+        if (not isinstance(size, list) or len(size) != 2
+                or any(type(value) is not int or value <= 0 for value in size)):
+            raise ValueError("Calibration image_size must be [width, height] in pixels")
+        fx, fy, cx, cy = (data[key] for key in ("fx", "fy", "cx", "cy"))
+        if not all(type(value) in (int, float) and np.isfinite(value) for value in (fx, fy, cx, cy)):
+            raise ValueError("Calibration focal lengths and principal point must be finite numbers")
+        width, height = size
+        if min(fx, fy) <= 0 or not (0 <= cx < width and 0 <= cy < height):
+            raise ValueError("Calibration needs positive focal lengths and a principal point inside the frame")
+        return cls((width, height), float(fx), float(fy), float(cx), float(cy))
+
+    def matrix(self, target: tuple[int, int]) -> np.ndarray:
+        k = np.array([[self.fx, 0., self.cx], [0., self.fy, self.cy], [0., 0., 1.]])
+        return rescale_intrinsics(k, self.image_size, target)
 
 
 def unproject(camera: Camera, pixels: np.ndarray, depth: np.ndarray) -> np.ndarray:

@@ -83,6 +83,10 @@ button, input, select, a { outline-offset: 3px; }
 .upload strong { font-size: 12px; font-weight: 560; }
 .upload small { font: 10px var(--mono); margin-top: 5px; color: var(--muted); }
 .upload input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; }
+.preflight { display: grid; gap: 5px; margin: -3px 0 15px; padding: 9px 10px; border-left: 2px solid #718979; background: #1b211d; color: #b9c7be; font: 10px/1.5 var(--mono); }
+.preflight strong { color: #e0ebe3; font-size: 11px; }
+.preflight .error { color: #efa693; }
+.preflight.error { color: #efa693; }
 .field { display: grid; gap: 6px; color: var(--muted); font: 11px var(--mono); margin-bottom: 12px; }
 .field input, .field select { width: 100%; color: #e6ebe7; background: #111212; border: 1px solid #383b39; border-radius: 0; padding: 8px; min-height: 33px; }
 .split-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 11px; }

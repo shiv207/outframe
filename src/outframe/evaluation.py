@@ -13,26 +13,32 @@ from .scene import read_scene
 from .splats import Splats, read_splats
 from .spatial import Grid
 
+DEPTH_ALPHA_THRESHOLD = .25
 
-def render(splats: Splats, camera: Camera, width: int, height: int) -> tuple[np.ndarray, ...]:
+
+def render(
+    splats: Splats, camera: Camera, width: int, height: int, *, near_plane: float = 1e-6,
+) -> tuple[np.ndarray, ...]:
     """Composite projected 3D Gaussian covariance front-to-back on the CPU."""
     rgb = np.zeros((height, width, 3), dtype=np.float32)
     alpha = np.zeros((height, width), dtype=np.float32)
     depth = np.zeros_like(alpha)
     pixels, z = project(camera, splats.xyz)
     r = camera.w2c[:, :3]
-    local = splats.xyz @ r.T + camera.w2c[:, 3]
     transforms = r @ Rotation.from_quat(splats.quat, scalar_first=True).as_matrix()
     transforms *= np.exp(splats.log_scale)[:, None, :]
     opacity = 1. / (1. + np.exp(-splats.opacity_logit[:, 0]))
     colors = splats.rgb
+    size = np.array([width, height])
+    # Match gsplat's padded-frustum clamp for the covariance Jacobian.
+    # The projected center still uses the original perspective projection.
+    offsets = np.clip(pixels, -.15 * size, 1.15 * size) - camera.k[:2, 2]
+    k = camera.k[:2, :2]
     for idx in np.argsort(z):
-        if z[idx] <= 1e-6:
+        if z[idx] <= near_plane:
             continue
         x, y = pixels[idx]
-        point = local[idx]
-        k = camera.k[:2, :2]
-        jacobian = np.column_stack((k / z[idx], -(k @ point[:2]) / z[idx] ** 2))
+        jacobian = np.column_stack((k, -offsets[idx])) / z[idx]
         projected = jacobian @ transforms[idx]
         covariance = projected @ projected.T + .3 * np.eye(2)
         radius = 3. * np.sqrt(covariance.diagonal())
@@ -66,7 +72,10 @@ def _ssim(a: np.ndarray, b: np.ndarray, mask: np.ndarray) -> float:
     return float((numerator / denominator)[mask].mean())
 
 
-def _novel_view(splats: Splats, reference: Path, timestamps: list[float], delta: float = .01) -> dict:
+def _novel_view(
+    splats: Splats, reference: Path, timestamps: list[float], delta: float = .01,
+    *, render_path: Path | None = None, near_plane: float = 1e-6,
+) -> dict:
     with np.load(reference, allow_pickle=False) as data:
         rgb = data["rgb"].astype(np.float32) / 255.
         height, width = rgb.shape[:2]
@@ -74,11 +83,11 @@ def _novel_view(splats: Splats, reference: Path, timestamps: list[float], delta:
         if not np.isfinite(timestamp) or any(abs(timestamp - used) <= delta for used in timestamps):
             raise ValueError(f"Reference {reference} must have an independent held-out timestamp")
         camera = Camera(data["intrinsics"], data["world_to_camera"][:3])
-        rendered, alpha, depth = render(splats, camera, width, height)
+        rendered, alpha, depth = render(splats, camera, width, height, near_plane=near_plane)
         valid = data["valid"].astype(bool) if "valid" in data else np.ones((height, width), dtype=bool)
         if not valid.any():
             raise ValueError(f"No valid reference pixels in {reference}")
-        mask = valid & (alpha >= .25)
+        mask = valid & (alpha >= DEPTH_ALPHA_THRESHOLD)
         # Full valid-reference comparison scores uncovered background as black.
         mse = float(((rendered - rgb)[valid] ** 2).mean())
         scores = {
@@ -94,6 +103,8 @@ def _novel_view(splats: Splats, reference: Path, timestamps: list[float], delta:
                 float(np.sqrt(((depth[supported] - target[supported]) ** 2).mean()))
                 if supported.any() else None
             )
+        if render_path is not None:
+            np.savez_compressed(render_path, rgb=rendered, alpha=alpha, depth=depth)
         return scores
 
 
@@ -149,9 +160,19 @@ def evaluate(config_path: Path) -> dict:
                 distance_b, _ = cKDTree(splats.xyz).query(target)
                 report["chamfer_mean_distance"] = float((distance_a.mean() + distance_b.mean()) / 2)
             if scene.get("novel_views"):
+                near_plane = float(scene.get("near_plane", 1e-6))
+                if not np.isfinite(near_plane) or near_plane <= 0:
+                    raise ValueError("Render near_plane must be finite and positive")
+                render_dir = base / scene["render_directory"] if "render_directory" in scene else None
+                if render_dir is not None:
+                    render_dir.mkdir(parents=True, exist_ok=True)
                 report["novel_views"] = [
-                    _novel_view(splats, base / view, manifest["keyframes"])
-                    for view in scene["novel_views"]
+                    _novel_view(
+                        splats, base / view, manifest["keyframes"],
+                        near_plane=near_plane,
+                        render_path=render_dir / f"{index:03d}.npz" if render_dir else None,
+                    )
+                    for index, view in enumerate(scene["novel_views"])
                 ]
         reports.append(report)
     if not reports:

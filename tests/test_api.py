@@ -7,6 +7,8 @@ from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
+import cv2
+import numpy as np
 
 from outframe import api
 
@@ -54,6 +56,48 @@ def test_validate_upload_and_settings(tmp_path, video, monkeypatch):
         monkeypatch.setattr(api, "MAX_UPLOAD_BYTES", len(video) - 1)
         assert submit(client, video).status_code == 413
         assert client.get(ENDPOINT).json() == []
+
+
+def test_high_detail_profile_uses_the_supported_full_quality_settings():
+    settings = api.Settings.for_profile("high-detail")
+    assert settings.keyframes == 20
+    assert settings.resolution == 560
+    assert settings.gaussian_budget == 120_000
+    assert settings.optimization_steps == 120
+    assert settings.device == "cuda"
+
+
+def test_photo_set_upload_persists_original_images_and_publishes_photo_metadata(tmp_path, monkeypatch):
+    images = []
+    for index in range(2):
+        rgb = np.random.default_rng(index).integers(0, 256, (96, 128, 3), dtype=np.uint8)
+        ok, encoded = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        assert ok
+        images.append((f"room-{index}.jpg", encoded.tobytes()))
+
+    def reconstruct(source, output, settings, *, progress, check_cancel):
+        assert source.name == "Photo set (2 images)"
+        assert len(source.paths) == 2
+        assert [path.read_bytes() for path in source.paths] == [item[1] for item in images]
+        progress("export")
+        (output / "scene.json").write_text(json.dumps({
+            "version": 1, "quality": "photo-set-test", "media_type": "photos",
+            "photo_set": {"image_count": 2}, "artifacts": {}, "metrics": {},
+        }))
+
+    monkeypatch.setattr(api, "reconstruct", reconstruct)
+    files = [("photos", (name, data, "image/jpeg")) for name, data in images]
+    with TestClient(api.create_app(tmp_path)) as client:
+        assert client.post(ENDPOINT, data={"profile": "low-vram"}, files=files[:1]).status_code == 422
+        response = client.post(ENDPOINT, data={"profile": "low-vram"}, files=files)
+        assert response.status_code == 202, response.text
+        job = response.json()
+        assert job["filename"] == "Photo set (2 images)"
+        job_url = f'{ENDPOINT}/{job["id"]}'
+        assert terminal_job(client, job_url)["state"] == "completed"
+        scene = client.get(f"{job_url}/scene").json()
+        assert scene["media_type"] == "photos"
+        assert scene["photo_set"]["image_count"] == 2
 
 
 def test_job_publication_and_restart_preserve_outputs(tmp_path, video, monkeypatch):
