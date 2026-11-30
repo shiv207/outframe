@@ -1,4 +1,4 @@
-"""Synthetic indoor occupancy completion research. Independent of reconstruction."""
+"""Indoor occupancy completion research. Independent of reconstruction."""
 
 from __future__ import annotations
 
@@ -9,9 +9,11 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
+from time import time
 from typing import Any
 
 import numpy as np
@@ -19,11 +21,13 @@ import torch
 from numpy.typing import NDArray
 from torch import Tensor, nn
 from torch.nn import functional as F
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Subset
 
 CAPTURE_PATTERNS = ("single", "stationary", "rotation", "translation", "handheld", "wide")
 SPLITS = ("train", "validation", "test")
-SOURCE_DATASETS = {"scannetpp", "hypersim", "hm3d", "structured3d"}
+SOURCE_DATASETS = {
+    "arkitscenes", "eth3d", "hm3d", "hypersim", "icl-nuim", "procedural", "scannetpp", "structured3d", "tum-rgbd",
+}
 CHECKPOINT_VERSION = 1
 INPUT_CHANNELS = ("partial_occupancy", "observed_free", "visible", "structural_prior")
 
@@ -64,6 +68,8 @@ class TrainConfig:
     preservation_weight: float = 0.5
     output_dir: str = "artifacts/training/synthetic-smoke"
     manifest: str = ""
+    validation_probe_size: int = 0
+    generated_validation_probes: bool = False
 
     def __post_init__(self) -> None:
         integers = (
@@ -86,6 +92,12 @@ class TrainConfig:
             raise ValueError("seed must be an integer in [0, 2**32)")
         if self.device not in ("cpu", "cuda"):
             raise ValueError("device must be cpu or cuda")
+        if type(self.validation_probe_size) is not int or self.validation_probe_size < 0:
+            raise ValueError("validation_probe_size must be a nonnegative integer")
+        if self.validation_probe_size and not self.manifest:
+            raise ValueError("Rotating validation probes require a manifest with a probe split")
+        if type(self.generated_validation_probes) is not bool:
+            raise ValueError("generated_validation_probes must be a boolean")
         if (
             not isinstance(self.output_dir, str)
             or not self.output_dir
@@ -250,16 +262,23 @@ class _SyntheticDataset(Dataset[CompletionSample]):
         return synthetic_scene(self.size, self.seed, scene_id, pattern)
 
 
+@dataclass(frozen=True)
+class _ManifestSample:
+    source: str
+    scene: str
+    file: Path
+
+
 class _ManifestDataset(Dataset[CompletionSample]):
-    def __init__(self, files: list[Path], grid_size: int) -> None:
-        self.files = files
+    def __init__(self, samples: list[_ManifestSample], grid_size: int) -> None:
+        self.samples = samples
         self.grid_size = grid_size
 
     def __len__(self) -> int:
-        return len(self.files)
+        return len(self.samples)
 
     def __getitem__(self, index: int) -> CompletionSample:
-        file = self.files[index]
+        file = self.samples[index].file
         with np.load(file, allow_pickle=False) as archive:
             names = ("target", "valid", "partial", "free")
             if any(name not in archive for name in names):
@@ -277,22 +296,31 @@ class _ManifestDataset(Dataset[CompletionSample]):
 
 def load_manifest(path: Path, grid_size: int) -> dict[str, Dataset[CompletionSample]]:
     document = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(document, dict) or document.get("schema_version") != 1:
-        raise ValueError("Expected a version 1 occupancy dataset manifest")
+    if not isinstance(document, dict) or document.get("schema_version") not in (1, 2):
+        raise ValueError("Expected a version 1 or 2 occupancy dataset manifest")
+    version = document["schema_version"]
     source = document.get("source")
-    if not isinstance(source, str) or source not in SOURCE_DATASETS:
-        raise ValueError(f"Manifest source must be one of {', '.join(sorted(SOURCE_DATASETS))}")
+    sources = SOURCE_DATASETS | ({"mixed"} if version == 2 else set())
+    if not isinstance(source, str) or source not in sources:
+        raise ValueError(f"Manifest source must be one of {', '.join(sorted(sources))}")
     if not isinstance(document.get("samples"), list):
         raise ValueError("Manifest samples must be a list")
-    files: dict[str, list[Path]] = {split: [] for split in SPLITS}
-    scene_splits: dict[str, str] = {}
+    samples: dict[str, list[_ManifestSample]] = {split: [] for split in SPLITS}
+    if version == 2:
+        samples["probe"] = []
+    scene_splits: dict[tuple[str, str], str] = {}
     file_splits: dict[Path, str] = {}
+    content_splits: dict[str, str] = {}
     directory = path.resolve().parent
     for record in document["samples"]:
         if not isinstance(record, dict):
             raise ValueError("Every manifest sample must specify scene_id, split and path")
         scene, split, name = (record.get(key) for key in ("scene_id", "split", "path"))
-        if not isinstance(scene, str) or not scene or split not in SPLITS or not isinstance(name, str):
+        origin = record.get("source") if source == "mixed" else source
+        if not isinstance(origin, str) or origin not in SOURCE_DATASETS:
+            raise ValueError("Every mixed dataset sample needs a known source")
+        if (not isinstance(scene, str) or not scene or not isinstance(split, str)
+                or split not in samples or not isinstance(name, str)):
             raise ValueError("Every manifest sample needs a scene_id, known split and relative path")
         file = (directory / name).resolve()
         if Path(name).is_absolute() or not file.is_relative_to(directory) or file.suffix != ".npz":
@@ -300,14 +328,22 @@ def load_manifest(path: Path, grid_size: int) -> dict[str, Dataset[CompletionSam
                 "Sample .npz files must be relative to and stay inside the manifest directory"
             )
         if (
-            scene_splits.setdefault(scene, split) != split
+            scene_splits.setdefault((origin, scene), split) != split
             or file_splits.setdefault(file, split) != split
         ):
             raise ValueError(f"Scene or sample appears in multiple splits: {scene}")
         if not file.is_file():
             raise ValueError(f"Sample file does not exist: {file}")
-        files[split].append(file)
-    return {split: _ManifestDataset(files[split], grid_size) for split in SPLITS}
+        if version == 2:
+            digest = sha256(file.read_bytes()).hexdigest()
+            if record.get("sha256") != digest:
+                raise ValueError(f"Sample checksum does not match manifest: {file}")
+            if split == "probe" and content_splits.get(digest) == "probe":
+                raise ValueError(f"Probe sample content appears twice: {file}")
+            if content_splits.setdefault(digest, split) != split:
+                raise ValueError(f"Sample content appears in multiple splits: {file}")
+        samples[split].append(_ManifestSample(origin, scene, file))
+    return {split: _ManifestDataset(rows, grid_size) for split, rows in samples.items()}
 
 
 def _conv_block(in_channels: int, out_channels: int) -> nn.Sequential:
@@ -447,7 +483,7 @@ def _datasets(cfg: TrainConfig) -> tuple[dict[str, Dataset[CompletionSample]], d
     if cfg.manifest:
         manifest = Path(cfg.manifest)
         datasets = load_manifest(manifest, cfg.grid_size)
-        if any(not len(dataset) for dataset in datasets.values()):
+        if any(not len(datasets[split]) for split in SPLITS):
             raise ValueError("The manifest requires nonempty train, validation and test splits")
         content = manifest.read_bytes()
         return datasets, {
@@ -472,7 +508,57 @@ def _datasets(cfg: TrainConfig) -> tuple[dict[str, Dataset[CompletionSample]], d
     }
 
 
-def _train(cfg: TrainConfig, resume: Path | None) -> dict[str, Any]:
+def _validation_rank(metrics: dict) -> tuple[float, float, float]:
+    groups = list(metrics.get("by_source", {}).values()) or [metrics]
+
+    def average(key: str) -> float | None:
+        values = [group[key] for group in groups if group[key] is not None]
+        return sum(values) / len(values) if values else None
+
+    iou, violations, brier = (average(key) for key in (
+        "unknown_iou", "observed_free_violation_rate", "unknown_brier",
+    ))
+    return (iou if iou is not None else -1., -(violations if violations is not None else 1.),
+            -(brier if brier is not None else 1.))
+
+
+def _evaluation_report(model, dataset, cfg, device) -> dict:
+    report = _evaluate(model, dataset, cfg, device)
+    if isinstance(dataset, _ManifestDataset):
+        groups: dict[str, list[int]] = {}
+        for i, sample in enumerate(dataset.samples):
+            groups.setdefault(sample.source, []).append(i)
+        report["by_source"] = {
+            source: {"samples": len(indices), **_evaluate(model, Subset(dataset, indices), cfg, device)}
+            for source, indices in groups.items()
+        }
+    return report
+
+
+def evaluate_completion(checkpoint: Path, *, manifest: Path | None = None, sample: Path | None = None) -> dict:
+    model, metadata = load_completion_model(checkpoint)
+    cfg = TrainConfig(**metadata["configuration"])
+    if (manifest is None) == (sample is None):
+        raise ValueError("Supply exactly one evaluation manifest or sample")
+    if manifest is not None:
+        test = load_manifest(manifest, cfg.grid_size)["test"]
+    else:
+        test = _ManifestDataset([_ManifestSample("local-sample", sample.stem, sample)], cfg.grid_size)
+    if not len(test):
+        raise ValueError("Completion evaluation requires at least one test sample")
+    previous_threads = torch.get_num_threads()
+    torch.set_num_threads(cfg.cpu_threads)
+    try:
+        return {"checkpoint": str(checkpoint), "epoch": metadata["completed_epochs"],
+                "test": _evaluation_report(model, test, cfg, torch.device("cpu"))}
+    finally:
+        torch.set_num_threads(previous_threads)
+
+
+def _train(
+    cfg: TrainConfig, resume: Path | None, initialize_from: Path | None,
+    deadline: float | None, defer_test: bool,
+) -> dict[str, Any]:
     device = torch.device(cfg.device)
     if device.type == "cuda":
         if not torch.cuda.is_available():
@@ -484,14 +570,32 @@ def _train(cfg: TrainConfig, resume: Path | None) -> dict[str, Any]:
     model = CompletionUNet(cfg.width).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.learning_rate)
     history: list[dict[str, Any]] = []
+    best: dict[str, Any] = {}
+    parent = None
     output = Path(cfg.output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
     checkpoint_path = output / "checkpoint.pt"
+    best_path = output / "best-checkpoint.pt"
+    probes = datasets.get("probe")
+    probe_order: list[int] | range = []
+    if cfg.validation_probe_size:
+        needed = cfg.epochs * cfg.validation_probe_size
+        if cfg.generated_validation_probes:
+            probes = _SyntheticDataset(cfg.grid_size, cfg.seed ^ 0x927D2AFE, range(1_000_000, 1_000_000 + needed))
+            probe_order = range(needed)
+        elif not isinstance(probes, _ManifestDataset) or len(probes) < needed:
+            raise ValueError(f"Rotating validation requires {needed} distinct probe samples")
+        else:
+            identities = [(sample.source, sample.scene) for sample in probes.samples]
+            if len(set(identities)) != len(identities):
+                raise ValueError("Use one sample per scene in the rotating probe split")
+            probe_order = np.random.default_rng(cfg.seed).permutation(len(probes)).tolist()
     if resume is not None:
         checkpoint = _read_checkpoint(resume, device)
         allowed_changes = {"epochs", "output_dir", "cpu_threads"}
+        defaults = asdict(TrainConfig())
         if data != checkpoint["data"] or any(
-            value != checkpoint["configuration"].get(key)
+            value != checkpoint["configuration"].get(key, defaults[key])
             for key, value in setup.items()
             if key not in allowed_changes
         ):
@@ -499,11 +603,48 @@ def _train(cfg: TrainConfig, resume: Path | None) -> dict[str, Any]:
         model.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         history = checkpoint["history"]
+        parent = checkpoint.get("initialized_from")
+        best = checkpoint.get("best", {})
+        if not best and history:
+            best = {"epoch": len(history), "model": deepcopy(model.state_dict()),
+                    "optimizer": deepcopy(optimizer.state_dict())}
+        if best and "validation" not in best:
+            best["validation"] = history[best["epoch"] - 1]["validation"]
         if cfg.epochs <= checkpoint["completed_epochs"]:
             raise ValueError("epochs must exceed the checkpoint's completed epoch count")
+    elif initialize_from is not None:
+        checkpoint = _read_checkpoint(initialize_from, device)
+        if any(checkpoint["configuration"][key] != setup[key] for key in ("width", "grid_size")):
+            raise ValueError("Initialization checkpoint grid size and width must match training")
+        model.load_state_dict(checkpoint["model"])
+        validation = _evaluation_report(model, datasets["validation"], cfg, device)
+        parent = {"path": str(initialize_from.resolve()), "epoch": checkpoint["completed_epochs"],
+                  "sha256": sha256(initialize_from.read_bytes()).hexdigest(), "validation": validation}
+        best = {"epoch": 0, "validation": validation, "model": deepcopy(model.state_dict()),
+                "optimizer": deepcopy(optimizer.state_dict())}
+
+    def save(write_best: bool) -> None:
+        payload = {
+            "schema_version": CHECKPOINT_VERSION, "input_channels": list(INPUT_CHANNELS),
+            "configuration": setup, "data": data, "completed_epochs": len(history),
+            "history": history, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+            "best": best, "initialized_from": parent,
+        }
+        _atomic_write(checkpoint_path, lambda path: torch.save(payload, path))
+        if write_best:
+            selected = {**payload, "completed_epochs": best["epoch"], "history": history[:best["epoch"]],
+                        "model": best["model"], "optimizer": best["optimizer"]}
+            _atomic_write(best_path, lambda path: torch.save(selected, path))
+
+    if best:
+        save(write_best=True)
 
     training = datasets["train"]
+    deadline_reached = False
     for epoch in range(len(history), cfg.epochs):
+        if deadline is not None and time() >= deadline:
+            deadline_reached = True
+            break
         model.train()
         indices = (
             np.random.default_rng(np.random.SeedSequence([cfg.seed, epoch]))
@@ -513,6 +654,9 @@ def _train(cfg: TrainConfig, resume: Path | None) -> dict[str, Any]:
         total = gradient_total = 0.0
         steps = 0
         for start in range(0, len(indices), cfg.batch_size):
+            if deadline is not None and time() >= deadline:
+                deadline_reached = True
+                break
             group = indices[start : start + cfg.batch_size]
             inputs, target, valid = _batch(training, group, device)
             optimizer.zero_grad(set_to_none=True)
@@ -521,11 +665,16 @@ def _train(cfg: TrainConfig, resume: Path | None) -> dict[str, Any]:
             norm = nn.utils.get_total_norm([p.grad for p in model.parameters() if p.grad is not None])
             if not torch.isfinite(norm) or not torch.isfinite(loss):
                 raise FloatingPointError("Nonfinite training loss or gradient")
+            if deadline is not None and time() >= deadline:
+                deadline_reached = True
+                break
             optimizer.step()
             total += loss.item() * len(group)
             gradient_total += norm.item()
             steps += 1
-        validation = _evaluate(model, datasets["validation"], cfg, device)
+        if deadline_reached:
+            break
+        validation = _evaluation_report(model, datasets["validation"], cfg, device)
         history.append(
             {
                 "epoch": epoch + 1,
@@ -534,26 +683,41 @@ def _train(cfg: TrainConfig, resume: Path | None) -> dict[str, Any]:
                 "validation": validation,
             }
         )
-        payload = {
-            "schema_version": CHECKPOINT_VERSION,
-            "input_channels": list(INPUT_CHANNELS),
-            "configuration": setup,
-            "data": data,
-            "completed_epochs": epoch + 1,
-            "history": history,
-            "model": model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-        }
-        _atomic_write(checkpoint_path, lambda path: torch.save(payload, path))
+        if probe_order:
+            start = epoch * cfg.validation_probe_size
+            batch = list(probe_order[start : start + cfg.validation_probe_size])
+            scenes = ([f"generated:{probes.scene_ids[index]}" for index in batch]
+                      if isinstance(probes, _SyntheticDataset)
+                      else [probes.samples[index].scene for index in batch])
+            history[-1]["probe"] = {
+                "scenes": scenes,
+                **_evaluate(model, Subset(probes, batch), cfg, device),
+            }
+        improved = not best or _validation_rank(validation) > _validation_rank(best["validation"])
+        if improved:
+            best = {"epoch": epoch + 1, "validation": validation, "model": deepcopy(model.state_dict()),
+                    "optimizer": deepcopy(optimizer.state_dict())}
+        save(write_best=improved)
+        print(f"Epoch {epoch + 1}/{cfg.epochs}: validation IoU {_validation_rank(validation)[0]:.7f}; "
+              f"best epoch {best['epoch']}", file=sys.stderr, flush=True)
+
+    if not best:
+        raise ValueError("No complete training epoch before the deadline")
+    model.load_state_dict(best["model"])
 
     summary: dict[str, Any] = {
         "configuration": setup,
         "data": data,
         "parameters": sum(parameter.numel() for parameter in model.parameters()),
         "torch_version": str(torch.__version__),
-        "completed_epochs": cfg.epochs,
+        "completed_epochs": len(history),
+        "deadline_reached": deadline_reached,
+        "initialized_from": parent,
         "history": history,
-        "test": _evaluate(model, datasets["test"], cfg, device),
+        "best_epoch": best["epoch"],
+        "best_validation": best["validation"],
+        "best_validation_macro_iou": _validation_rank(best["validation"])[0],
+        "test": None if defer_test else _evaluation_report(model, datasets["test"], cfg, device),
         "memory": {
             "process_lifetime_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             * (1 if sys.platform == "darwin" else 1024),
@@ -562,6 +726,7 @@ def _train(cfg: TrainConfig, resume: Path | None) -> dict[str, Any]:
             else None,
         },
         "checkpoint": str(checkpoint_path),
+        "best_checkpoint": str(best_path),
     }
     _atomic_write(
         output / "metrics.json",
@@ -573,7 +738,14 @@ def _train(cfg: TrainConfig, resume: Path | None) -> dict[str, Any]:
     return summary
 
 
-def train(config_path: Path, *, resume: Path | None = None) -> dict[str, Any]:
+def train(
+    config_path: Path, *, resume: Path | None = None, initialize_from: Path | None = None,
+    deadline: float | None = None, defer_test: bool = False,
+) -> dict[str, Any]:
+    if resume is not None and initialize_from is not None:
+        raise ValueError("Choose either resume or initialize_from")
+    if deadline is not None and not math.isfinite(deadline):
+        raise ValueError("Training deadline must be a finite Unix timestamp")
     with config_path.open("rb") as handle:
         table = tomllib.load(handle)
     if set(table) != {"training"} or not isinstance(table["training"], dict):
@@ -586,6 +758,6 @@ def train(config_path: Path, *, resume: Path | None = None) -> dict[str, Any]:
     torch.set_num_threads(config.cpu_threads)
     try:
         with torch.random.fork_rng(devices=[]):
-            return _train(config, resume)
+            return _train(config, resume, initialize_from, deadline, defer_test)
     finally:
         torch.set_num_threads(previous_threads)

@@ -1,4 +1,6 @@
 import json
+from hashlib import sha256
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -10,6 +12,7 @@ from outframe.training import (  # noqa: E402
     CompletionSample,
     TrainConfig,
     completion_loss,
+    evaluate_completion,
     load_completion_model,
     load_manifest,
     ray_observations,
@@ -143,3 +146,53 @@ def test_checkpoint_resume_matches_uninterrupted_training(tmp_path):
         actual = model(torch.zeros((1, 4, 8, 8, 8)))
     assert actual.shape == (1, 1, 8, 8, 8)
     assert torch.isfinite(actual).all()
+
+
+def test_mixed_training_rotates_probes_and_reloads_selected_checkpoint(tmp_path):
+    manifest = tmp_path / "mixed.json"
+    splits = ("train", "train", "validation", "probe", "probe", "test")
+    rows = []
+    for index, split in enumerate(splits):
+        generated = synthetic_scene(8, 73, index, "translation")
+        path = tmp_path / f"{index}.npz"
+        np.savez(path, **{key: getattr(generated, key) for key in ("target", "valid", "partial", "free")})
+        rows.append({"scene_id": str(index), "source": "icl-nuim" if index == 1 else "procedural",
+                     "path": path.name, "split": split, "sha256": sha256(path.read_bytes()).hexdigest()})
+    document = {"schema_version": 2, "source": "mixed", "samples": rows}
+    manifest.write_text(json.dumps(document))
+    config = tmp_path / "completion.toml"
+    config.write_text(
+        '[training]\ngrid_size = 8\nwidth = 4\nbatch_size = 1\nepochs = 2\ncpu_threads = 1\n'
+        f'validation_probe_size = 1\nmanifest = "{manifest}"\noutput_dir = "{tmp_path / "run"}"\n'
+    )
+    result = train(config)
+    assert {scene for epoch in result["history"] for scene in epoch["probe"]["scenes"]} == {"3", "4"}
+    assert result["best_validation"]["unknown_iou"] == max(
+        epoch["validation"]["unknown_iou"] for epoch in result["history"]
+    )
+    reloaded = evaluate_completion(Path(result["best_checkpoint"]), manifest=manifest)
+    assert reloaded["epoch"] == result["best_epoch"]
+    assert reloaded["test"] == result["test"]
+
+    copied = tmp_path / "copied.npz"
+    copied.write_bytes((tmp_path / rows[0]["path"]).read_bytes())
+    rows.append(dict(rows[0], scene_id="separate-id", path=copied.name, split="test"))
+    manifest.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="content appears in multiple splits"):
+        load_manifest(manifest, 8)
+
+
+def test_expired_warm_start_retains_parent_weights_and_defers_holdout(tmp_path):
+    settings = '[training]\ngrid_size = 8\nwidth = 4\ntrain_scenes = 2\nvalidation_scenes = 2\ntest_scenes = 2\n'
+    config = tmp_path / "training.toml"
+    config.write_text(settings + f'epochs = 1\noutput_dir = "{tmp_path / "parent"}"\n')
+    parent = Path(train(config)["best_checkpoint"])
+    config.write_text(settings + f'epochs = 2\nseed = 11\noutput_dir = "{tmp_path / "next"}"\n')
+    result = train(config, initialize_from=parent, deadline=0, defer_test=True)
+    assert result["completed_epochs"] == result["best_epoch"] == 0
+    assert result["deadline_reached"]
+    assert result["test"] is None
+    assert result["initialized_from"]["epoch"] == 1
+    a, _ = load_completion_model(parent)
+    b, _ = load_completion_model(Path(result["best_checkpoint"]))
+    assert all(torch.equal(a.state_dict()[k], b.state_dict()[k]) for k in a.state_dict())

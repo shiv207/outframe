@@ -17,7 +17,7 @@ const modes: { id: Mode; label: string }[] = [
 ];
 
 const stages: Record<string, string> = {
-  decode: 'Decoding video',
+  decode: 'Preparing input frames',
   select: 'Selecting keyframes',
   geometry: 'Estimating depth and poses',
   fusion: 'Fusing consistent depth',
@@ -26,6 +26,23 @@ const stages: Record<string, string> = {
   gaussians: 'Building Gaussians',
   export: 'Exporting scene',
 };
+
+type MediaPreflight =
+  | { kind: 'loading' }
+  | { kind: 'video'; width: number; height: number; duration: number; sizeBytes: number }
+  | { kind: 'photos'; sizes: { width: number; height: number }[]; sizeBytes: number }
+  | { kind: 'error'; message: string };
+
+const MAX_VIDEO_SECONDS = 600;
+const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
+const MIN_PHOTOS = 2;
+const MAX_PHOTOS = 40;
+
+function durationLabel(seconds: number) {
+  const minutes = Math.floor(seconds / 60);
+  const remainder = Math.round(seconds % 60);
+  return minutes > 0 ? `${minutes}m ${remainder}s` : `${remainder}s`;
+}
 
 const artifactLabels: Record<string, string> = {
   'observed.gaussian.ply': 'Gaussian PLY',
@@ -123,20 +140,97 @@ function Capture({ onQueued }: { onQueued: (job: Job) => void }) {
   const [profile, setProfile] = useState('low-vram');
   const [keyframes, setKeyframes] = useState(8);
   const [resolution, setResolution] = useState(252);
-  const [filename, setFilename] = useState('');
+  const [optimizationSteps, setOptimizationSteps] = useState(0);
+  const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [preflight, setPreflight] = useState<MediaPreflight>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
+  useEffect(() => {
+    if (!selectedFiles.length) {
+      setPreflight(undefined);
+      return;
+    }
+    setPreflight({ kind: 'loading' });
+    let cancelled = false;
+    const sizeBytes = selectedFiles.reduce((total, file) => total + file.size, 0);
+    const videos = selectedFiles.filter((file) => /\.(mp4|mov)$/i.test(file.name));
+    const photos = selectedFiles.filter((file) => /\.(jpe?g|png|webp)$/i.test(file.name));
+    if (videos.length === 1 && selectedFiles.length === 1) {
+      const url = URL.createObjectURL(videos[0]);
+      const media = document.createElement('video');
+      const onLoaded = () => {
+        if (!cancelled) setPreflight({
+          kind: 'video', width: media.videoWidth, height: media.videoHeight,
+          duration: media.duration, sizeBytes,
+        });
+      };
+      const onError = () => {
+        if (!cancelled) setPreflight({ kind: 'error', message: 'Could not read this video. Try an MP4 or MOV file.' });
+      };
+      media.preload = 'metadata';
+      media.addEventListener('loadedmetadata', onLoaded, { once: true });
+      media.addEventListener('error', onError, { once: true });
+      media.src = url;
+      return () => {
+        cancelled = true;
+        media.removeEventListener('loadedmetadata', onLoaded);
+        media.removeEventListener('error', onError);
+        media.removeAttribute('src');
+        media.load();
+        URL.revokeObjectURL(url);
+      };
+    }
+    if (photos.length === selectedFiles.length) {
+      const urls = photos.map((file) => URL.createObjectURL(file));
+      void Promise.all(urls.map((url) => new Promise<{ width: number; height: number }>((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight });
+        image.onerror = () => reject(new Error('Could not read one of these photos.'));
+        image.src = url;
+      }))).then((sizes) => {
+        if (!cancelled) setPreflight({ kind: 'photos', sizes, sizeBytes });
+      }).catch((cause: unknown) => {
+        if (!cancelled) setPreflight({
+          kind: 'error', message: cause instanceof Error ? cause.message : 'Could not read these photos.',
+        });
+      });
+      return () => {
+        cancelled = true;
+        urls.forEach((url) => URL.revokeObjectURL(url));
+      };
+    }
+    setPreflight({ kind: 'error', message: 'Choose one video or a photo set, not a mixture.' });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedFiles]);
+
   function changeProfile(value: string) {
     setProfile(value);
-    setKeyframes(value === 'low-vram' ? 8 : 10);
-    setResolution(value === 'low-vram' ? 252 : 420);
+    if (value === 'low-vram') {
+      setKeyframes(8);
+      setResolution(252);
+      setOptimizationSteps(0);
+    } else if (value === 'high-detail') {
+      setKeyframes(20);
+      setResolution(560);
+      setOptimizationSteps(120);
+    } else {
+      setKeyframes(10);
+      setResolution(420);
+      setOptimizationSteps(0);
+    }
   }
 
   async function enqueue(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     const body = new FormData(form);
+    const uploads = body.getAll('media').filter((entry): entry is File => typeof entry !== 'string');
+    body.delete('media');
+    if (preflight?.kind === 'video') body.append('video', uploads[0]);
+    if (preflight?.kind === 'photos') uploads.forEach((file) => body.append('photos', file));
     const completion = body.get('complete') === 'on';
     body.delete('complete');
     body.set('completion', completion ? 'architectural' : 'none');
@@ -157,13 +251,39 @@ function Capture({ onQueued }: { onQueued: (job: Job) => void }) {
       <form onSubmit={(event) => void enqueue(event)}>
         <label className="upload">
           <span className="upload-icon" aria-hidden="true">↑</span>
-          <span><strong>{filename || 'Choose video'}</strong><small>MP4 or MOV · up to 256 MiB</small></span>
-          <input aria-label="Choose video" type="file" name="video" accept=".mp4,.mov,video/mp4,video/quicktime"
-            required onChange={(event) => setFilename(event.target.files?.[0]?.name ?? '')} />
+          <span><strong>{selectedFiles.length === 0 ? 'Choose video or photos'
+            : selectedFiles.length === 1 ? selectedFiles[0].name : `${selectedFiles.length} photos selected`}</strong>
+            <small>MP4/MOV up to 10 minutes · 2–40 JPG, PNG, or WebP photos · 1 GiB total</small></span>
+          <input aria-label="Choose video or photos" type="file" name="media" multiple
+            accept=".mp4,.mov,.jpg,.jpeg,.png,.webp,video/mp4,video/quicktime,image/jpeg,image/png,image/webp"
+            required onChange={(event) => setSelectedFiles(Array.from(event.target.files ?? []))} />
         </label>
+        {preflight?.kind === 'loading' && <p className="preflight" role="status">Reading media details…</p>}
+        {preflight?.kind === 'error' && <p className="preflight error" role="alert">{preflight.message}</p>}
+        {preflight?.kind === 'video' && (
+          <div className="preflight" data-testid="video-preflight" role="status">
+            <strong>Video preflight</strong>
+            <span>{durationLabel(preflight.duration)} · {preflight.width} × {preflight.height} · {(preflight.sizeBytes / (1024 * 1024)).toFixed(1)} MiB</span>
+            {(preflight.duration > MAX_VIDEO_SECONDS || preflight.sizeBytes > MAX_UPLOAD_BYTES)
+              ? <span className="error">This video is over Outframe’s current limit.</span>
+              : <span>Outframe will correct display rotation, scan sharp overlapping frames, and prepare them for reconstruction. Your original video stays unchanged.</span>}
+          </div>
+        )}
+        {preflight?.kind === 'photos' && (
+          <div className="preflight" data-testid="photo-preflight" role="status">
+            <strong>Photo preflight</strong>
+            <span>{preflight.sizes.length} photos · {preflight.sizes.map(({ width, height }) => `${width} × ${height}`).join(', ')} · {(preflight.sizeBytes / (1024 * 1024)).toFixed(1)} MiB</span>
+            {preflight.sizes.length < MIN_PHOTOS
+              ? <span className="error">Choose at least two overlapping photos with some camera movement.</span>
+              : preflight.sizes.length > MAX_PHOTOS || preflight.sizeBytes > MAX_UPLOAD_BYTES
+                ? <span className="error">This photo set is over Outframe’s current limit.</span>
+                : <span>Outframe will check sharpness and overlap before reconstruction. Keep the photos from one camera path; originals stay unchanged.</span>}
+          </div>
+        )}
         <label className="field"><span>Profile</span>
           <select name="profile" value={profile} onChange={(event) => changeProfile(event.target.value)}>
             <option value="low-vram">Low VRAM</option><option value="default">Standard</option>
+            <option value="high-detail">High detail · NVIDIA GPU</option>
           </select>
         </label>
         <div className="split-fields">
@@ -172,15 +292,28 @@ function Capture({ onQueued }: { onQueued: (job: Job) => void }) {
               value={keyframes} onChange={(event) => setKeyframes(event.target.valueAsNumber || 0)} />
           </label>
           <label className="field"><span>Resolution</span>
-            <select name="resolution" value={resolution} onChange={(event) => setResolution(Number(event.target.value))}>
-              <option value="196">196 px</option><option value="252">252 px</option>
-              <option value="336">336 px</option><option value="420">420 px</option><option value="504">504 px</option>
+          <select name="resolution" value={resolution} onChange={(event) => setResolution(Number(event.target.value))}>
+            <option value="196">196 px</option><option value="252">252 px</option>
+            <option value="336">336 px</option><option value="420">420 px</option><option value="504">504 px</option>
+            <option value="560">560 px</option>
             </select>
           </label>
         </div>
+        <label className="field"><span>Gaussian detail</span>
+          <select name="optimization_steps" value={optimizationSteps} onChange={(event) => setOptimizationSteps(Number(event.target.value))}>
+            <option value="0">Quick preview</option>
+            <option value="120">Refined (NVIDIA GPU)</option>
+          </select>
+        </label>
         <label className="check"><input type="checkbox" name="complete" defaultChecked />Architectural completion</label>
         {error && <div className="notice error" role="alert">{error}</div>}
-        <button className="run" type="submit" disabled={busy || !filename}>{busy ? 'Uploading…' : 'Reconstruct'}</button>
+        <button className="run" type="submit" disabled={busy || !selectedFiles.length || !preflight
+          || preflight?.kind === 'loading' || preflight?.kind === 'error'
+          || (preflight?.kind === 'video' && (preflight.duration > MAX_VIDEO_SECONDS || preflight.sizeBytes > MAX_UPLOAD_BYTES))
+          || (preflight?.kind === 'photos' && (preflight.sizes.length < MIN_PHOTOS
+            || preflight.sizes.length > MAX_PHOTOS || preflight.sizeBytes > MAX_UPLOAD_BYTES))}>
+          {busy ? 'Uploading…' : 'Prepare & reconstruct'}
+        </button>
       </form>
     </section>
   );
@@ -189,6 +322,7 @@ function Capture({ onQueued }: { onQueued: (job: Job) => void }) {
 function SceneDetails({ job, scene }: { job: Job; scene: Scene }) {
   const voxels = scene.metrics.voxels;
   const entries = [
+    ['Source', scene.media_type === 'photos' ? `${scene.photo_set?.image_count ?? 0} photos` : 'Video'],
     ['Cameras', scene.cameras.length],
     ['Gaussians', scene.metrics.gaussians],
     ['Depth samples', scene.metrics.supported_samples],

@@ -6,7 +6,7 @@ import shutil
 import sqlite3
 from collections.abc import Iterator
 from contextlib import asynccontextmanager, closing, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, Thread
@@ -23,15 +23,16 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from .ingestion import probe
+from .ingestion import MAX_PHOTOS, MIN_PHOTOS, PHOTO_EXTENSIONS, PhotoSet, decode_photos, probe
 from .pipeline import Settings, reconstruct
 from .scene import read_scene
 
 PREFIX = "/api/v1/reconstructions"
-MAX_UPLOAD_BYTES = 256 * 1024 * 1024
+MAX_UPLOAD_BYTES = 1024 * 1024 * 1024
 MAX_MULTIPART_OVERHEAD = 64 * 1024
 MAX_PENDING = 8
 MAX_CONCURRENT_UPLOADS = 3
+MAX_MEDIA_FILES = MAX_PHOTOS
 INTEGER_SETTINGS = ("keyframes", "resolution", "gaussian_budget", "voxel_resolution", "optimization_steps")
 TEXT_SETTINGS = ("device", "completion")
 STATES = Literal["queued", "running", "completed", "failed", "cancelled"]
@@ -61,6 +62,13 @@ class WorkerStopping(Exception):
 
 class UploadTooLarge(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class UploadSelection:
+    media_type: Literal["video", "photos"]
+    files: tuple[UploadFile, ...]
+    filename: str
 
 
 class QueueFull(Exception):
@@ -229,8 +237,19 @@ class JobStore:
                 self.check_cancel(job_id)
                 output.mkdir(exist_ok=True)
                 if not (output / "scene.json").is_file():
+                    input_path = job_dir / row["input_name"]
+                    if input_path.name == "photos.json":
+                        photo_manifest = json.loads(input_path.read_text())
+                        image_paths = tuple((job_dir / item).resolve() for item in photo_manifest["files"])
+                        if any(job_dir.resolve() not in path.parents for path in image_paths):
+                            raise ValueError("Photo set contains an invalid stored path")
+                        source = PhotoSet(
+                            image_paths, tuple(photo_manifest["filenames"]), photo_manifest["name"],
+                        )
+                    else:
+                        source = input_path
                     reconstruct(
-                        job_dir / row["input_name"], output, Settings(**json.loads(row["settings"])),
+                        source, output, Settings(**json.loads(row["settings"])),
                         progress=lambda stage: self.progress(job_id, stage),
                         check_cancel=lambda: self.check_cancel(job_id),
                     )
@@ -254,18 +273,37 @@ class JobStore:
             raise HTTPException(500, "The published scene manifest is unavailable") from exc
 
 
-def _request_options(form: FormData) -> tuple[UploadFile, str, Settings]:
-    upload = form.get("video")
-    if not isinstance(upload, UploadFile) or not upload.filename:
-        raise HTTPException(422, "A video file is required")
-    filename = upload.filename.replace("\\", "/").split("/")[-1]
-    if len(filename) > 255 or Path(filename).suffix.lower() not in {".mp4", ".mov"}:
-        raise HTTPException(422, "Choose an MP4 or MOV video")
-    if upload.size is not None and upload.size > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, "Video exceeds the upload size limit")
-    items = form.multi_items()
-    options = {key: value for key, value in items if key != "video"}
-    if len(options) != len(items) - 1 or set(options) - {"profile", *INTEGER_SETTINGS, *TEXT_SETTINGS}:
+def _request_options(form: FormData) -> tuple[UploadSelection, Settings]:
+    videos = form.getlist("video")
+    photos = form.getlist("photos")
+    if videos and photos:
+        raise HTTPException(422, "Upload either one video or a photo set, not both")
+    if videos:
+        if len(videos) != 1 or not isinstance(videos[0], UploadFile) or not videos[0].filename:
+            raise HTTPException(422, "Upload one MP4 or MOV video")
+        files = (videos[0],)
+        media_type: Literal["video", "photos"] = "video"
+        filename = files[0].filename.replace("\\", "/").split("/")[-1]
+        if len(filename) > 255:
+            raise HTTPException(422, "Video filename is too long")
+        if Path(filename).suffix.lower() not in {".mp4", ".mov"}:
+            raise HTTPException(422, "Choose an MP4 or MOV video")
+    else:
+        if not MIN_PHOTOS <= len(photos) <= MAX_PHOTOS or any(
+            not isinstance(photo, UploadFile) or not photo.filename for photo in photos
+        ):
+            raise HTTPException(422, f"Upload between {MIN_PHOTOS} and {MAX_PHOTOS} photos")
+        files = tuple(photos)
+        media_type = "photos"
+        for photo in files:
+            if Path(photo.filename).suffix.lower() not in PHOTO_EXTENSIONS:
+                raise HTTPException(422, "Photo sets support JPG, PNG, and WebP images")
+        filename = f"Photo set ({len(files)} images)"
+    if sum(upload.size or 0 for upload in files) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "Upload exceeds the 1 GiB media size limit")
+    items = [(key, value) for key, value in form.multi_items() if key not in {"video", "photos"}]
+    options = {key: value for key, value in items}
+    if len(options) != len(items) or set(options) - {"profile", *INTEGER_SETTINGS, *TEXT_SETTINGS}:
         raise HTTPException(422, "Unexpected or duplicate reconstruction settings")
     try:
         overrides = {key: int(options[key]) for key in INTEGER_SETTINGS if key in options}
@@ -273,7 +311,7 @@ def _request_options(form: FormData) -> tuple[UploadFile, str, Settings]:
         settings = Settings.for_profile(options.get("profile", "default"), **overrides)
     except (TypeError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
-    return upload, filename, settings
+    return UploadSelection(media_type, files, filename), settings
 
 
 def _save_upload(upload: UploadFile, path: Path) -> None:
@@ -285,6 +323,35 @@ def _save_upload(upload: UploadFile, path: Path) -> None:
                 raise UploadTooLarge("Video exceeds the upload size limit")
             target.write(chunk)
     probe(path)
+
+
+def _save_photo_set(selection: UploadSelection, job_dir: Path) -> str:
+    image_dir = job_dir / "source-images"
+    image_dir.mkdir()
+    total = 0
+    stored_paths = []
+    filenames = []
+    for index, upload in enumerate(selection.files):
+        original_name = upload.filename.replace("\\", "/").split("/")[-1]
+        suffix = Path(original_name).suffix.lower()
+        path = image_dir / f"{index:03d}{suffix}"
+        with path.open("xb") as target:
+            while chunk := upload.file.read(1024 * 1024):
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise UploadTooLarge("Photo set exceeds the 1 GiB media size limit")
+                target.write(chunk)
+        stored_paths.append(path)
+        filenames.append(original_name)
+    photo_set = PhotoSet(tuple(stored_paths), tuple(filenames), selection.filename)
+    decode_photos(photo_set)
+    manifest = {
+        "name": selection.filename,
+        "files": [path.relative_to(job_dir).as_posix() for path in stored_paths],
+        "filenames": filenames,
+    }
+    (job_dir / "photos.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return "photos.json"
 
 
 def create_app(root: Path, frontend: Path | None = None) -> FastAPI:
@@ -318,16 +385,21 @@ def create_app(root: Path, frontend: Path | None = None) -> FastAPI:
     @app.post(PREFIX, status_code=202)
     async def submit(request: Request) -> Job:
         try:
-            async with request.form(max_files=1, max_fields=8, max_part_size=16 * 1024) as form:
-                upload, filename, settings = _request_options(form)
+            async with request.form(max_files=MAX_MEDIA_FILES, max_fields=8, max_part_size=16 * 1024) as form:
+                selection, settings = _request_options(form)
                 job_id = uuid4().hex
                 job_dir = store.jobs / job_id
                 job_dir.mkdir()
-                input_name = f"source{Path(filename).suffix.lower()}"
                 committed = False
                 try:
-                    await run_in_threadpool(_save_upload, upload, job_dir / input_name)
-                    job = await run_in_threadpool(store.enqueue, job_id, filename, input_name, settings)
+                    if selection.media_type == "video":
+                        input_name = f"source{Path(selection.files[0].filename).suffix.lower()}"
+                        await run_in_threadpool(_save_upload, selection.files[0], job_dir / input_name)
+                    else:
+                        input_name = await run_in_threadpool(_save_photo_set, selection, job_dir)
+                    job = await run_in_threadpool(
+                        store.enqueue, job_id, selection.filename, input_name, settings,
+                    )
                     committed = True
                     return job
                 except UploadTooLarge as exc:
@@ -343,7 +415,7 @@ def create_app(root: Path, frontend: Path | None = None) -> FastAPI:
                         await run_in_threadpool(shutil.rmtree, job_dir)
         except StarletteHTTPException as exc:
             if request.scope.get("outframe.upload_limit"):
-                raise HTTPException(413, "Video exceeds the upload size limit") from exc
+                raise HTTPException(413, "Uploaded media exceeds the 1 GiB size limit") from exc
             raise
 
     @app.get(PREFIX)

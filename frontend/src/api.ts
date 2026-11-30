@@ -7,6 +7,11 @@ const settings = z.object({
   resolution: z.number(),
   completion: z.string(),
 });
+const photoSet = z.object({
+  image_count: z.number(),
+  filenames: z.array(z.string()),
+  display_sizes: z.array(z.tuple([z.number(), z.number()])),
+});
 
 const job = z.object({
   id: z.string(),
@@ -22,6 +27,8 @@ const job = z.object({
 const manifest = z.object({
   version: z.literal(1),
   quality: z.string(),
+  media_type: z.enum(['video', 'photos']).optional(),
+  photo_set: photoSet.optional(),
   warnings: z.array(z.string()),
   scale: z.string(),
   artifacts: z.record(z.string(), z.string()),

@@ -67,3 +67,58 @@ The default 12-epoch configuration ran on an Apple M2 CPU with two PyTorch threa
 Held-out test IoU was 0.6890, with a Brier score of 0.1142 on 11,013 valid unknown voxels. Raw test predictions violated 0.120% of observed free voxels and retained 98.32% of observed surface voxels. Peak process RSS was 333,266,944 bytes for the single run, including baseline Python and PyTorch memory. CUDA was unavailable on the test host.
 
 All 12 focused training tests passed. Real indoor scans, CUDA training and learned completion in the reconstruction pipeline require separate validation.
+
+## Run the 15-epoch mixed-data experiment
+
+Prepare or verify the pinned archives, then train the occupancy model on CUDA. The preparation script saves a scene-disjoint manifest and the normalized grids under ignored artifacts.
+
+```sh
+.venv/bin/python scripts/prepare-completion-data.py
+.venv/bin/outframe train --config configs/completion-mixed.toml
+```
+
+The converter prepares 16×16×16 grids from generated rooms, ICL-NUIM, and TUM RGB-D. A version 2 manifest can mix supported sources. Each sample has a source, original scene ID, split, relative NPZ path, and SHA-256 digest. Loaders reject samples that cross split boundaries by scene, resolved path, or file digest. Keep different captures of the same physical room together.
+
+Every epoch scores the same validation rooms to make checkpoint rankings comparable. It also evaluates two fresh rooms from the separate `probe` split. Probe rooms are drawn without replacement from a seeded order. The probe scores are diagnostic. Checkpoint selection favors higher hidden-occupancy IoU, then fewer observed free-space violations, then lower Brier score. Exact ties keep the earlier epoch. The supervised loss updates model weights. The evaluations determine which checkpoint to keep.
+
+- `checkpoint.pt` holds the latest training state. Use it to resume an interrupted run.
+- `best-checkpoint.pt` holds the strongest validation epoch, including its optimizer state. Use it to evaluate or continue from that epoch.
+- `metrics.json` records all fixed validation scores, probe scene IDs and scores, the winning epoch, and held-out test results for the winner.
+
+Resume with a larger epoch budget while keeping the same manifest. Budget at least two unused probe rooms for each extra epoch in the supplied configuration. When resuming an older checkpoint that only saved the latest weights, selection can recover that epoch and compare later epochs.
+
+### Replay the winner on another input
+
+Use the manifest for the sealed test split. Use `--sample` for one separately prepared RGB-D occupancy crop with reference labels. The model receives the crop's partial occupancy and free-space masks.
+
+```sh
+data=artifacts/training/occupancy15
+.venv/bin/outframe evaluate-completion \
+  --checkpoint "$data/mixed/best-checkpoint.pt" --manifest "$data/manifest.json"
+.venv/bin/outframe evaluate-completion \
+  --checkpoint "$data/mixed/best-checkpoint.pt" \
+  --sample "$data/volumes/tum-rgbd-freiburg3-structure-far-000.npz"
+```
+
+The [mixed-data benchmark](BENCHMARKS.md#mixed-data-occupancy-training) records the scores and which physical scenes the model saw. Reconstruction continues to use architectural completion.
+
+### Continue training with a larger corpus
+
+Use `--initialize-from` to start from a compatible checkpoint when the dataset changes. It imports model weights, starts a fresh optimizer, and scores the parent at epoch zero. Use `--resume` to continue the same dataset and optimizer from the latest completed epoch. When validation spans more than one source, checkpoint selection gives each source equal weight. Setting `generated_validation_probes = true` draws new procedural probes from a separate seed and scene ID range.
+
+## Export a completion checkpoint for Android
+
+Use `scripts/export-completion-android.py` to export the saved validation winner as an ONNX model. The exporter checks the model against PyTorch on labeled grids and writes the input and output contract to `contract.json`. It also writes a small fixture for an Android CPU test. The ONNX input is a prepared four-channel occupancy grid. The app still needs video processing, depth and camera estimates, and 3D rendering to reconstruct a room from video.
+
+```sh
+run=artifacts/training/phone-20261130
+uv pip install --python .venv/bin/python --target "$run/mobile-dev/deps" \
+  onnx==1.19.1 onnxruntime==1.23.2
+PYTHONPATH="$run/mobile-dev/deps" .venv/bin/python scripts/export-completion-android.py \
+  --checkpoint "$run/model/best-checkpoint.pt" --manifest "$run/corpus/manifest.json" \
+  --out "$run/android"
+```
+
+Use a fresh export directory for a replay. The Android runtime pin is `com.microsoft.onnxruntime:onnxruntime-android:1.23.2`. Use the matching Python `onnxruntime==1.23.2` and `onnx==1.19.1` for the parity check. [ONNX Runtime for mobile](https://onnxruntime.ai/docs/get-started/with-mobile.html)
+
+For a time-bounded experiment, pass `--stop-at` with a Unix timestamp. The train command stops optimizer updates at the cutoff and discards a partial epoch. It retains the latest completed epoch and the best validation checkpoint. Use `--defer-test` during training stages and score the final checkpoint with `evaluate-completion` after selection.

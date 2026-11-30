@@ -9,6 +9,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from uuid import uuid4
 
+from .geometry import IntrinsicsCalibration
 from .pipeline import Settings, reconstruct
 from .scene import read_scene
 
@@ -46,16 +47,26 @@ def main() -> int:
     run = commands.add_parser("reconstruct")
     run.add_argument("video", type=Path)
     run.add_argument("--out", type=Path)
-    run.add_argument("--profile", choices=["default", "low-vram"], default="default")
+    run.add_argument("--profile", choices=["default", "low-vram", "high-detail"], default="default")
     run.add_argument("--device", choices=["auto", "cpu", "cuda"])
     run.add_argument("--completion", choices=["none", "architectural"])
+    run.add_argument("--intrinsics", type=Path, help="Use a JSON lens calibration for the display-oriented video")
     for field in ("keyframes", "resolution", "gaussian-budget", "voxel-resolution", "optimization-steps"):
         run.add_argument(f"--{field}", type=int)
     inspect = commands.add_parser("inspect")
     inspect.add_argument("scene", type=Path)
     train = commands.add_parser("train")
     train.add_argument("--config", type=Path, required=True)
-    train.add_argument("--resume", type=Path)
+    start = train.add_mutually_exclusive_group()
+    start.add_argument("--resume", type=Path)
+    start.add_argument("--initialize-from", type=Path, help="Start with weights from a compatible checkpoint")
+    train.add_argument("--stop-at", type=float, help="Stop updates at this Unix timestamp")
+    train.add_argument("--defer-test", action="store_true", help="Reserve test evaluation for a later command")
+    check_completion = commands.add_parser("evaluate-completion")
+    check_completion.add_argument("--checkpoint", type=Path, required=True)
+    reference = check_completion.add_mutually_exclusive_group(required=True)
+    reference.add_argument("--manifest", type=Path)
+    reference.add_argument("--sample", type=Path)
     evaluate = commands.add_parser("evaluate")
     evaluate.add_argument("--config", type=Path, required=True)
     server = commands.add_parser("serve")
@@ -75,9 +86,11 @@ def main() -> int:
                     )
                 }
                 output = args.out or (Path("artifacts") / uuid4().hex[:12])
+                calibration = IntrinsicsCalibration.read(args.intrinsics) if args.intrinsics else None
                 with redirect_stdout(sys.stderr):
                     result = reconstruct(
                         args.video, output, Settings.for_profile(args.profile, **overrides),
+                        calibration=calibration,
                         progress=lambda stage: print(stage, file=sys.stderr, flush=True),
                     )
                 print(f"Scene saved to {output / 'scene.json'}", file=sys.stderr)
@@ -86,7 +99,12 @@ def main() -> int:
             case "train":
                 from .training import train
 
-                result = train(args.config, resume=args.resume)
+                result = train(args.config, resume=args.resume, initialize_from=args.initialize_from,
+                               deadline=args.stop_at, defer_test=args.defer_test)
+            case "evaluate-completion":
+                from .training import evaluate_completion
+
+                result = evaluate_completion(args.checkpoint, manifest=args.manifest, sample=args.sample)
             case "evaluate":
                 from .evaluation import evaluate
 

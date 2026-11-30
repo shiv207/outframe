@@ -14,8 +14,8 @@ import numpy as np
 
 from .fusion import downsample, observe
 from .da3_runtime import DA3_MODEL, DA3_REVISION
-from .geometry import Camera, DepthAnything, Geometry
-from .ingestion import Frame, decode, select
+from .geometry import Camera, DepthAnything, Geometry, IntrinsicsCalibration
+from .ingestion import Frame, PhotoSet, decode, decode_photos, select
 from .scene import ARTIFACT_TYPES, write_json, write_mesh
 from .spatial import Grid, complete, fit_planes, integrate
 from .splats import make_splats, optimize, write_points, write_splats
@@ -51,6 +51,11 @@ class Settings:
             base = cls()
         elif profile == "low-vram":
             base = cls(keyframes=8, resolution=252, gaussian_budget=28_000, voxel_resolution=48)
+        elif profile == "high-detail":
+            base = cls(
+                keyframes=20, resolution=560, gaussian_budget=120_000, voxel_resolution=72,
+                optimization_steps=120, device="cuda",
+            )
         else:
             raise ValueError(f"Unknown reconstruction profile: {profile}")
         return replace(base, **{key: value for key, value in overrides.items() if value is not None})
@@ -72,13 +77,26 @@ def _device(request: str) -> str:
     return "cpu"
 
 
-def _geometry(path: Path, video: Path, frames: list[Frame], settings: Settings, device: str) -> Geometry:
-    with video.open("rb") as stream:
-        input_digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    cache_signature = repr((
+def _geometry(
+    path: Path, source: Path | PhotoSet, frames: list[Frame], settings: Settings, device: str,
+    *, calibration: IntrinsicsCalibration | None = None,
+) -> Geometry:
+    if isinstance(source, PhotoSet):
+        digest = hashlib.sha256(b"outframe-photo-set\0")
+        for filename, image in zip(source.filenames, source.paths, strict=True):
+            digest.update(filename.encode())
+            digest.update(b"\0")
+            with image.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+        input_digest = digest.hexdigest()
+    else:
+        with source.open("rb") as stream:
+            input_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    cache_key = (
         "geometry1", input_digest, DA3_REVISION, settings.resolution, device,
         [frame.timestamp for frame in frames],
-    ))
+    )
+    cache_signature = repr(cache_key if calibration is None else (*cache_key, calibration))
     if path.is_file():
         try:
             with np.load(path, allow_pickle=False) as data:
@@ -88,6 +106,10 @@ def _geometry(path: Path, video: Path, frames: list[Frame], settings: Settings, 
         except (OSError, ValueError, KeyError):
             pass
     geometry = DepthAnything().infer(frames, settings.resolution, device)
+    if calibration is not None:
+        # The pinned DA3 input processor resizes equally sized video frames without cropping.
+        intrinsics = calibration.matrix(geometry.depth.shape[:0:-1])
+        geometry = replace(geometry, cameras=tuple(Camera(intrinsics, c.w2c) for c in geometry.cameras))
     temporary = path.with_name(f".{path.name}.tmp")
     with temporary.open("wb") as stream:
         np.savez_compressed(
@@ -105,10 +127,11 @@ def _no_op(*_args) -> None:
 
 
 def reconstruct(
-    video: Path,
+    source: Path | PhotoSet,
     output: Path,
     settings: Settings,
     *,
+    calibration: IntrinsicsCalibration | None = None,
     progress: Callable[[str], None] = _no_op,
     check_cancel: Callable[[], None] = _no_op,
 ) -> dict:
@@ -118,12 +141,13 @@ def reconstruct(
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError(f"Reconstruction already active in {output}") from exc
-        return _reconstruct(video, output, settings, progress, check_cancel)
+        return _reconstruct(source, output, settings, progress, check_cancel, calibration)
 
 
 def _reconstruct(
-    video: Path, output: Path, settings: Settings,
+    source: Path | PhotoSet, output: Path, settings: Settings,
     progress: Callable[[str], None], check_cancel: Callable[[], None],
+    calibration: IntrinsicsCalibration | None,
 ) -> dict:
     if (output / "scene.json").exists():
         raise ValueError(f"Scene already exists in {output}")
@@ -131,13 +155,28 @@ def _reconstruct(
     timings: dict[str, float] = {}
     artifacts: dict[str, str] = {}
     metrics: dict = {"stage_seconds": timings}
+    cuda = None
 
     @contextmanager
     def stage(name: str):
         check_cancel()
         progress(name)
+        profile_cuda = cuda is not None and name in {"geometry", "gaussians"}
+        if profile_cuda:
+            cuda.synchronize()
+            cuda.reset_peak_memory_stats()
         start = perf_counter()
         yield
+        if profile_cuda:
+            cuda.synchronize()
+            peaks = {
+                "allocated": int(cuda.max_memory_allocated()),
+                "reserved": int(cuda.max_memory_reserved()),
+            }
+            metrics.setdefault("cuda_stage_peak_bytes", {})[name] = peaks
+            for kind, value in peaks.items():
+                key = f"cuda_peak_{kind}_bytes"
+                metrics[key] = max(metrics.get(key, 0), value)
         timings[name] = round(perf_counter() - start, 4)
 
     def artifact(name: str) -> Path:
@@ -145,15 +184,27 @@ def _reconstruct(
         return output / name
 
     with stage("decode"):
-        metadata, frames = decode(video)
+        is_photo_set = isinstance(source, PhotoSet)
+        if is_photo_set:
+            metadata, frames = decode_photos(source)
+            if calibration is not None:
+                raise ValueError("Camera calibration is not supported for photo sets")
+        else:
+            metadata, frames = decode(source)
+        if calibration is not None:
+            size = (metadata.width, metadata.height)
+            if metadata.rotation_degrees % 180:
+                size = size[::-1]
+            if calibration.image_size != size:
+                raise ValueError(f"Calibration image_size must match the display-oriented video size {size}")
     with stage("select"):
         selection = select(frames, settings.keyframes)
     del frames
     warnings: list[str] = []
     manifest: dict = {
         "version": 1,
-        "source": video.name,
-        "video": asdict(metadata),
+        "source": source.name,
+        "media_type": "photos" if is_photo_set else "video",
         "settings": asdict(settings),
         "scale": "relative",
         "coordinate_system": "right-handed OpenCV cameras; optical-axis depth; world-to-camera matrices",
@@ -168,6 +219,10 @@ def _reconstruct(
         "keyframes": [frame.timestamp for frame in selection.frames],
         "model": None,
     }
+    if is_photo_set:
+        manifest["photo_set"] = asdict(metadata)
+    else:
+        manifest["video"] = asdict(metadata)
     metrics.update(
         overlapping_pairs=selection.pairs_with_overlap,
         parallax_pairs=selection.pairs_with_parallax,
@@ -182,14 +237,17 @@ def _reconstruct(
         device = _device(settings.device)
         if settings.optimization_steps and device != "cuda":
             raise RuntimeError("Gaussian optimization requires --device cuda")
-        with stage("geometry"):
-            if device == "cuda":
-                import torch
+        if device == "cuda":
+            import torch
 
-                torch.cuda.reset_peak_memory_stats()
-            geometry = _geometry(
-                artifact("observations.npz"), video, selection.frames, settings, device
-            )
+            cuda = torch.cuda
+        with stage("geometry"):
+            geometry_args = (artifact("observations.npz"), source, selection.frames, settings, device)
+            if calibration is None:
+                geometry = _geometry(*geometry_args)
+            else:
+                geometry = _geometry(*geometry_args, calibration=calibration)
+                manifest["intrinsics_calibration"] = asdict(calibration)
             manifest["model"] = {"id": geometry.model, "revision": geometry.revision, "device": device}
             centers = np.stack([camera.center for camera in geometry.cameras])
             baseline = float(np.linalg.norm(centers[:, None] - centers[None, :], axis=-1).max())
@@ -213,6 +271,8 @@ def _reconstruct(
                 warnings.append("Too few depth samples agreed across camera views.")
             else:
                 warnings.append("Monocular scene units are relative. Depth and pose come from a pretrained estimate.")
+                if calibration is not None:
+                    warnings.append("Reconstruction uses supplied lens calibration for the video frames.")
                 manifest["quality"] = "reconstructed"
                 manifest["cameras"] = [
                     {"timestamp": frame.timestamp, "intrinsics": camera.k.tolist(),
@@ -252,10 +312,6 @@ def _reconstruct(
                     metrics["gaussians"] = len(splats.xyz)
                     manifest["gaussian_fit"] = "optimized" if settings.optimization_steps else "initialized"
                     write_splats(artifact("observed.gaussian.ply"), splats)
-        if device == "cuda":
-            metrics["cuda_peak_allocated_bytes"] = int(torch.cuda.max_memory_allocated())
-            metrics["cuda_peak_reserved_bytes"] = int(torch.cuda.max_memory_reserved())
-
     with stage("export"):
         if manifest["quality"] == "reconstructed":
             write_points(artifact("observed.ply"), cloud.xyz, cloud.rgb)
